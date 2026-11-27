@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
+use crate::adb;
 use crate::fmt;
-use crate::mtp::{self, Device};
-use crate::transfer::{self, Dir, Event, Report};
+use crate::mtp;
+use crate::transfer::{self, Backend, Dir, Event, Report, Target};
 
 pub const SIZES: [u64; 6] = [
     16 * 1024 * 1024,
@@ -60,7 +61,6 @@ impl Progress {
 
 #[derive(Debug, Default, Clone)]
 pub struct LastRun {
-    pub dir: Option<Dir>,
     pub reports: Vec<Report>,
     pub cancelled: bool,
     pub error: Option<String>,
@@ -72,9 +72,26 @@ pub struct Running {
     pub handle: transfer::Handle,
 }
 
+/// How the app was started.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub backend: Option<Backend>,
+    pub adb_serial: Option<String>,
+    pub adb_base: String,
+    pub mount: Option<PathBuf>,
+    pub folder: String,
+    pub keep: bool,
+}
+
 pub struct App {
-    pub device: Option<Device>,
-    pub explicit_mount: Option<PathBuf>,
+    pub backend: Backend,
+    pub mtp_devices: Vec<mtp::Device>,
+    pub adb_devices: Vec<adb::Device>,
+    /// Set when adb itself is missing or broken, so the UI can explain why.
+    pub adb_note: Option<String>,
+    pub adb_serial: Option<String>,
+    pub adb_base: String,
+    pub mount: Option<PathBuf>,
     pub folder: String,
     pub keep: bool,
     pub size_idx: usize,
@@ -94,12 +111,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(explicit_mount: Option<PathBuf>, folder: String, keep: bool) -> Self {
+    pub fn new(opts: Options) -> Self {
+        let backend = opts.backend.unwrap_or(Backend::Mtp);
         let mut app = App {
-            device: None,
-            explicit_mount,
-            folder,
-            keep,
+            backend,
+            mtp_devices: Vec::new(),
+            adb_devices: Vec::new(),
+            adb_note: None,
+            adb_serial: opts.adb_serial,
+            adb_base: adb::normalize_base(&opts.adb_base),
+            mount: opts.mount,
+            folder: opts.folder,
+            keep: opts.keep,
             size_idx: DEFAULT_SIZE_IDX,
             custom_size: None,
             running: None,
@@ -116,6 +139,15 @@ impl App {
             frame: 0,
         };
         app.rescan(true);
+
+        // No explicit backend: prefer MTP when a phone shows up there, otherwise adb.
+        if opts.backend.is_none()
+            && app.mtp_devices.is_empty()
+            && app.adb_devices.iter().any(|d| d.usable())
+        {
+            app.backend = Backend::Adb;
+            app.rescan(false);
+        }
         app
     }
 
@@ -161,65 +193,171 @@ impl App {
         self.level = level;
     }
 
+    pub fn mtp_device(&self) -> Option<&mtp::Device> {
+        self.mtp_devices.first()
+    }
+
+    /// The adb device we would use: `--adb-serial` first, then the first usable one.
+    pub fn adb_device(&self) -> Option<&adb::Device> {
+        if let Some(serial) = &self.adb_serial
+            && let Some(device) = self.adb_devices.iter().find(|d| &d.serial == serial)
+        {
+            return Some(device);
+        }
+        self.adb_devices
+            .iter()
+            .find(|d| d.usable())
+            .or_else(|| self.adb_devices.first())
+    }
+
+    pub fn device_summary(&self) -> Option<String> {
+        match self.backend {
+            Backend::Mtp => self.mtp_device().map(|d| d.summary()),
+            Backend::Adb => self.adb_device().map(|d| d.summary()),
+        }
+    }
+
+    /// Folder shown in the UI: a plain name for MTP, an absolute remote path for adb.
+    pub fn folder_label(&self) -> String {
+        match self.backend {
+            Backend::Mtp => self.folder.clone(),
+            Backend::Adb => adb::join_remote(&self.adb_base, &self.folder),
+        }
+    }
+
+    pub fn path_text(&self) -> Option<String> {
+        match self.backend {
+            Backend::Mtp => self.mtp_device().map(|d| d.storage.display().to_string()),
+            Backend::Adb => self.adb_device().map(|d| {
+                format!(
+                    "{}:{}",
+                    d.serial,
+                    adb::join_remote(&self.adb_base, &self.folder)
+                )
+            }),
+        }
+    }
+
     pub fn rescan(&mut self, try_mount: bool) {
         if self.is_running() {
             return;
         }
-        if let Some(path) = self.explicit_mount.clone() {
-            match mtp::scan_explicit(&path) {
-                Ok(dev) => {
-                    self.push_log(format!("device: {}", dev.summary()), Level::Info);
-                    self.device = Some(dev);
-                }
+        let mut notes: Vec<String> = Vec::new();
+
+        let (mtp_devices, mut log) = match &self.mount {
+            Some(path) => match mtp::scan_explicit(path) {
+                Ok(device) => (vec![device], Vec::new()),
                 Err(e) => {
-                    self.push_log(e, Level::Error);
-                    self.device = None;
+                    notes.push(e);
+                    (Vec::new(), Vec::new())
                 }
+            },
+            None => mtp::discover(try_mount && self.backend == Backend::Mtp),
+        };
+        self.mtp_devices = mtp_devices;
+        notes.append(&mut log);
+
+        match adb::list() {
+            Ok(mut devices) => {
+                if self.adb_serial.is_none() {
+                    self.adb_serial = devices
+                        .iter()
+                        .find(|d| d.usable())
+                        .map(|d| d.serial.clone());
+                }
+                let selected = self.adb_serial.clone();
+                if let Some(serial) = &selected
+                    && let Some(device) = devices.iter_mut().find(|d| &d.serial == serial)
+                {
+                    adb::refresh_details(device, &self.adb_base);
+                }
+                let unauthorized: Vec<String> = devices
+                    .iter()
+                    .filter(|d| d.state == "unauthorized")
+                    .map(|d| d.serial.clone())
+                    .collect();
+                if !unauthorized.is_empty() {
+                    notes.push(format!(
+                        "adb device {} unauthorized - accept the USB debugging prompt, then press r",
+                        unauthorized.join(", ")
+                    ));
+                }
+                self.adb_devices = devices;
+                self.adb_note = None;
             }
+            Err(e) => {
+                self.adb_devices.clear();
+                self.adb_note = Some(e.clone());
+                notes.push(format!("adb: {e}"));
+            }
+        }
+
+        let (message, level) = match self.backend {
+            Backend::Mtp => match self.mtp_devices.first() {
+                Some(device) => (format!("MTP device: {}", device.summary()), Level::Info),
+                None => (
+                    "no MTP device - set \"File transfer / MTP\" on the phone and press r (a: adb)"
+                        .to_string(),
+                    Level::Warn,
+                ),
+            },
+            Backend::Adb => match self.adb_devices.iter().find(|d| d.usable()) {
+                Some(device) => (format!("adb device: {}", device.summary()), Level::Info),
+                None => (
+                    if let Some(note) = &self.adb_note {
+                        format!("{note} (press a for MTP)")
+                    } else if let Some(device) = self.adb_devices.first() {
+                        format!(
+                            "adb device {} is {} - authorise it on the phone, then press r",
+                            device.serial, device.state
+                        )
+                    } else {
+                        "no adb device - enable USB debugging and press r (a: MTP)".to_string()
+                    },
+                    Level::Warn,
+                ),
+            },
+        };
+        notes.push(message);
+        self.push_log(notes.join("; "), level);
+    }
+
+    /// Switch between the gvfs MTP mount and adb.
+    pub fn switch_backend(&mut self) {
+        if self.is_running() {
+            self.push_log(
+                "cancel the running test before switching backends",
+                Level::Warn,
+            );
             return;
         }
-        let (devices, mut log) = mtp::discover(try_mount);
-        match devices.first() {
-            Some(dev) => {
-                if log.is_empty() {
-                    self.push_log(format!("device: {}", dev.summary()), Level::Info);
-                } else {
-                    log.push(format!("device: {}", dev.summary()));
-                    self.push_log(log.join("; "), Level::Info);
-                }
-                if devices.len() > 1 {
-                    self.push_log(
-                        format!(
-                            "{} storages visible, using {}",
-                            devices.len(),
-                            dev.storage_name
-                        ),
-                        Level::Info,
-                    );
-                }
-                self.device = Some(dev.clone());
-            }
-            None => {
-                if log.is_empty() {
-                    log.push(
-                        "no MTP device found - enable \"File transfer / MTP\" on the phone and press r"
-                            .to_string(),
-                    );
-                }
-                self.push_log(log.join("; "), Level::Warn);
-                self.device = None;
-            }
-        }
+        self.backend = match self.backend {
+            Backend::Mtp => Backend::Adb,
+            Backend::Adb => Backend::Mtp,
+        };
+        self.rescan(self.backend == Backend::Mtp);
     }
 
     /// Re-read free space without remounting.
     pub fn refresh_device(&mut self) {
-        if let Some(current) = self.device.clone()
-            && let Some(fresh) = mtp::scan_mounted()
-                .into_iter()
-                .find(|d| d.storage == current.storage)
-        {
-            self.device = Some(fresh);
+        match self.backend {
+            Backend::Mtp => {
+                if let Some(current) = self.mtp_device().cloned()
+                    && let Some(fresh) = mtp::scan_mounted()
+                        .into_iter()
+                        .find(|d| d.storage == current.storage)
+                {
+                    self.mtp_devices = vec![fresh];
+                }
+            }
+            Backend::Adb => {
+                let Some(serial) = self.adb_device().map(|d| d.serial.clone()) else {
+                    return;
+                };
+                if let Some(device) = self.adb_devices.iter_mut().find(|d| d.serial == serial) {
+                    adb::refresh_details(device, &self.adb_base);
+                }
+            }
         }
     }
 
@@ -228,12 +366,42 @@ impl App {
             self.push_log("a test is already running (Esc to cancel)", Level::Warn);
             return;
         }
-        let Some(device) = self.device.clone() else {
-            self.push_log("no MTP device - connect it and press r", Level::Error);
-            return;
+
+        let (target, summary, free) = match self.backend {
+            Backend::Mtp => match self.mtp_devices.first() {
+                Some(device) => (
+                    Target::Mtp {
+                        storage: device.storage.clone(),
+                    },
+                    device.summary(),
+                    device.free,
+                ),
+                None => {
+                    self.push_log("no MTP device - connect it and press r", Level::Error);
+                    return;
+                }
+            },
+            Backend::Adb => match self.adb_devices.iter().find(|d| d.usable()) {
+                Some(device) => (
+                    Target::Adb {
+                        serial: device.serial.clone(),
+                        base: self.adb_base.clone(),
+                    },
+                    device.summary(),
+                    device.free,
+                ),
+                None => {
+                    self.push_log(
+                        "no usable adb device - enable USB debugging and press r",
+                        Level::Error,
+                    );
+                    return;
+                }
+            },
         };
+
         let needed = self.size() + 8 * 1024 * 1024;
-        if let Some(free) = device.free
+        if let Some(free) = free
             && free > 0
             && matches!(dir, Dir::Upload | Dir::Both)
             && free < needed
@@ -250,7 +418,7 @@ impl App {
         }
 
         let cfg = transfer::Config {
-            storage: device.storage.clone(),
+            target,
             folder: self.folder.clone(),
             size: self.size(),
             dir,
@@ -266,10 +434,11 @@ impl App {
         self.last = None;
         self.push_log(
             format!(
-                "starting {} test with {} on {}",
+                "starting {} test with {} via {} on {}",
                 dir.label(),
                 fmt::bytes(cfg.size),
-                device.storage_name
+                self.backend.label(),
+                summary
             ),
             Level::Info,
         );
@@ -331,7 +500,6 @@ impl App {
                 };
                 self.speeds.clear();
                 self.peak_bps = 0.0;
-                false
             }
             Event::Progress {
                 done,
@@ -354,7 +522,6 @@ impl App {
                         self.speeds.remove(0);
                     }
                 }
-                false
             }
             Event::PhaseDone(report) => {
                 self.history.push(report.clone());
@@ -362,7 +529,6 @@ impl App {
                     .get_or_insert_with(LastRun::default)
                     .reports
                     .push(report);
-                false
             }
             Event::Log(msg) => {
                 let level = if msg.contains("error") || msg.contains("cannot") {
@@ -373,7 +539,6 @@ impl App {
                     Level::Info
                 };
                 self.push_log(msg, level);
-                false
             }
             Event::Finished(outcome) => {
                 let last = self.last.get_or_insert_with(LastRun::default);
@@ -381,7 +546,6 @@ impl App {
                 last.cancelled = outcome.cancelled;
                 last.error = outcome.error.clone();
                 last.secs = last.reports.iter().map(|r| r.secs).sum();
-                last.dir = last.reports.first().map(|r| r.dir).or(last.dir);
                 if let Some(err) = &outcome.error {
                     self.push_log(err.clone(), Level::Error);
                 } else if outcome.cancelled {
@@ -390,15 +554,23 @@ impl App {
                     let summary = last
                         .reports
                         .iter()
-                        .map(|r| format!("{} {}", r.dir.label(), fmt::rate(r.bps())))
+                        .map(|r| {
+                            format!(
+                                "{} {} {}",
+                                r.dir.label(),
+                                r.backend.label(),
+                                fmt::rate(r.bps())
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     self.push_log(format!("done: {summary}"), Level::Info);
                 }
                 self.refresh_device();
-                true
+                return true;
             }
         }
+        false
     }
 
     pub fn shutdown(&mut self) {
@@ -414,7 +586,8 @@ impl App {
     /// Deterministic state without touching any device (used by UI tests).
     pub fn for_test() -> Self {
         App {
-            device: Some(Device {
+            backend: Backend::Mtp,
+            mtp_devices: vec![mtp::Device {
                 mount: PathBuf::from("/run/user/1000/gvfs/mtp:host=Pixel_7a"),
                 storage: PathBuf::from(
                     "/run/user/1000/gvfs/mtp:host=Pixel_7a/Internal shared storage",
@@ -423,8 +596,19 @@ impl App {
                 label: "Pixel 7a".to_string(),
                 free: Some(40 * 1024 * 1024 * 1024),
                 total: Some(128 * 1024 * 1024 * 1024),
-            }),
-            explicit_mount: None,
+            }],
+            adb_devices: vec![adb::Device {
+                serial: "a17469c8".to_string(),
+                state: "device".to_string(),
+                model: "Pixel 7a".to_string(),
+                android: "16".to_string(),
+                free: Some(40 * 1024 * 1024 * 1024),
+                total: Some(128 * 1024 * 1024 * 1024),
+            }],
+            adb_note: None,
+            adb_serial: None,
+            adb_base: adb::DEFAULT_BASE.to_string(),
+            mount: None,
             folder: "MTP_Speedtest".to_string(),
             keep: false,
             size_idx: DEFAULT_SIZE_IDX,

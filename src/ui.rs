@@ -10,7 +10,7 @@ use ratatui::widgets::{
 
 use crate::app::{App, LastRun, Level};
 use crate::fmt;
-use crate::transfer::Dir;
+use crate::transfer::{Backend, Dir};
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
@@ -44,6 +44,10 @@ fn key(k: &'static str, desc: &'static str) -> Vec<Span<'static>> {
     ]
 }
 
+fn label(text: &'static str) -> Span<'static> {
+    Span::styled(text, Style::new().fg(MUTED))
+}
+
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let chunks = Layout::vertical([
@@ -65,61 +69,131 @@ pub fn draw(f: &mut Frame, app: &App) {
 }
 
 fn draw_device(f: &mut Frame, app: &App, area: Rect) {
-    let active = app.device.is_some();
-    let block = pane("MTP device", active);
+    let title = format!("{} device", app.backend.title());
+    let block = pane(&title, app.device_summary().is_some());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     let mut lines: Vec<Line> = Vec::new();
-    match &app.device {
-        Some(dev) => {
-            lines.push(Line::from(vec![
-                Span::styled("Device  ", Style::new().fg(MUTED)),
-                Span::styled(dev.summary(), Style::new().add_modifier(Modifier::BOLD)),
-            ]));
-            let space_style = match dev.free {
-                Some(free) if free < 512 * 1024 * 1024 => Style::new().fg(BAD),
-                _ => Style::new(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled("Space   ", Style::new().fg(MUTED)),
-                Span::styled(dev.space_text(), space_style),
-                Span::styled("   folder ", Style::new().fg(MUTED)),
-                Span::styled(app.folder.clone(), Style::new().fg(ACCENT)),
-                Span::styled(
-                    if app.keep {
-                        "   keep on device"
-                    } else {
-                        "   delete after test"
-                    },
+    match app.backend {
+        Backend::Mtp => match app.mtp_device() {
+            Some(dev) => {
+                lines.push(Line::from(vec![
+                    label("Device  "),
+                    Span::styled(dev.summary(), Style::new().add_modifier(Modifier::BOLD)),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Space   "),
+                    Span::styled(
+                        dev.space_text(),
+                        if matches!(dev.free, Some(free) if free < 512 * 1024 * 1024) {
+                            Style::new().fg(BAD)
+                        } else {
+                            Style::new()
+                        },
+                    ),
+                    label("   folder "),
+                    Span::styled(app.folder_label(), Style::new().fg(ACCENT)),
+                    label(keep_hint(app.keep)),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Path    "),
+                    Span::styled(
+                        fmt::middle_ellipsis(
+                            &dev.storage.display().to_string(),
+                            inner.width.saturating_sub(10) as usize,
+                        ),
+                        Style::new().fg(MUTED),
+                    ),
+                ]));
+            }
+            None => {
+                lines.push(Line::from(Span::styled(
+                    "No MTP device detected",
+                    Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Unlock the phone and pick \"File transfer / MTP\" in its USB notification,",
+                    Style::new().fg(WARN),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "then press r. Press a to switch to an adb device instead.",
                     Style::new().fg(MUTED),
-                ),
-            ]));
-            let path = dev.storage.display().to_string();
-            lines.push(Line::from(vec![
-                Span::styled("Path    ", Style::new().fg(MUTED)),
-                Span::styled(
-                    fmt::middle_ellipsis(&path, inner.width.saturating_sub(10) as usize),
+                )));
+            }
+        },
+        Backend::Adb => match app.adb_device() {
+            Some(dev) if dev.usable() => {
+                lines.push(Line::from(vec![
+                    label("Device  "),
+                    Span::styled(dev.summary(), Style::new().add_modifier(Modifier::BOLD)),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Serial  "),
+                    Span::styled(dev.serial.clone(), Style::new().fg(ACCENT)),
+                    label("   space "),
+                    Span::styled(
+                        dev.space_text(),
+                        if matches!(dev.free, Some(free) if free < 512 * 1024 * 1024) {
+                            Style::new().fg(BAD)
+                        } else {
+                            Style::new()
+                        },
+                    ),
+                    label(keep_hint(app.keep)),
+                ]));
+                lines.push(Line::from(vec![
+                    label("Path    "),
+                    Span::styled(
+                        fmt::middle_ellipsis(
+                            &app.path_text().unwrap_or_default(),
+                            inner.width.saturating_sub(10) as usize,
+                        ),
+                        Style::new().fg(MUTED),
+                    ),
+                ]));
+            }
+            Some(dev) => {
+                lines.push(Line::from(Span::styled(
+                    format!("adb device {} is {}", dev.serial, dev.state),
+                    Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Unlock the phone and accept the \"Allow USB debugging\" prompt,",
+                    Style::new().fg(WARN),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "then press r. Press a to use MTP instead.",
                     Style::new().fg(MUTED),
-                ),
-            ]));
-        }
-        None => {
-            lines.push(Line::from(Span::styled(
-                "No MTP device detected",
-                Style::new().fg(BAD).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(Span::styled(
-                "Unlock the phone and pick \"File transfer / MTP\" in the USB notification,",
-                Style::new().fg(WARN),
-            )));
-            lines.push(Line::from(Span::styled(
-                "then press r. gvfs + libmtp are required on this machine.",
-                Style::new().fg(MUTED),
-            )));
-        }
+                )));
+            }
+            None => {
+                lines.push(Line::from(Span::styled(
+                    "No adb device detected",
+                    Style::new().fg(BAD).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    app.adb_note.clone().unwrap_or_else(|| {
+                        "Enable USB debugging and connect the phone, then press r.".to_string()
+                    }),
+                    Style::new().fg(WARN),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "Press a to switch back to the MTP backend.",
+                    Style::new().fg(MUTED),
+                )));
+            }
+        },
     }
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn keep_hint(keep: bool) -> &'static str {
+    if keep {
+        "   keep on device"
+    } else {
+        "   delete after test"
+    }
 }
 
 fn draw_test(f: &mut Frame, app: &App, area: Rect) {
@@ -141,35 +215,35 @@ fn draw_test(f: &mut Frame, app: &App, area: Rect) {
         (_, false) => ("idle - press u, d or b to start".to_string(), MUTED),
     };
     let params = Line::from(vec![
-        Span::styled("Params  ", Style::new().fg(MUTED)),
+        label("Params  "),
         Span::styled(
             fmt::bytes(app.size()),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  folder ", Style::new().fg(MUTED)),
-        Span::styled(app.folder.clone(), Style::new().fg(ACCENT)),
-        Span::styled(
-            if app.keep {
-                "  ·  files kept on device"
-            } else {
-                "  ·  files deleted after test"
-            },
-            Style::new().fg(MUTED),
-        ),
+        label("  ·  via "),
+        Span::styled(app.backend.label(), Style::new().fg(ACCENT)),
+        label("  ·  folder "),
+        Span::styled(app.folder_label(), Style::new().fg(ACCENT)),
+        label(if app.keep {
+            "  ·  files kept on device"
+        } else {
+            "  ·  files deleted after test"
+        }),
     ]);
     let status = Line::from(vec![
-        Span::styled("Status  ", Style::new().fg(MUTED)),
+        label("Status  "),
         Span::styled(status, Style::new().fg(status_color)),
     ]);
     f.render_widget(Paragraph::new(vec![params, status]), rows[0]);
 
-    // Bar with a centered percentage on top.
+    // Bar, then the numbers underneath.
     let p = &app.progress;
     let ratio = p.ratio();
     let gauge = Gauge::default()
         .ratio(ratio)
         .label("")
-        .gauge_style(Style::new().fg(OK).bg(Color::DarkGray));
+        .style(Style::new().bg(Color::DarkGray))
+        .gauge_style(Style::new().fg(OK));
     f.render_widget(gauge, rows[1]);
 
     let detail = if app.is_running() {
@@ -184,11 +258,11 @@ fn draw_test(f: &mut Frame, app: &App, area: Rect) {
                 format!("{} / {}", fmt::bytes(p.done), fmt::bytes(p.total)),
                 Style::new().add_modifier(Modifier::BOLD),
             ),
-            Span::styled("   avg ", Style::new().fg(MUTED)),
+            label("   avg "),
             Span::styled(fmt::rate(p.avg_bps()), Style::new().fg(OK)),
-            Span::styled("   now ", Style::new().fg(MUTED)),
+            label("   now "),
             Span::styled(fmt::rate(p.instant_bps), Style::new().fg(ACCENT)),
-            Span::styled("   ETA ", Style::new().fg(MUTED)),
+            label("   ETA "),
             Span::styled(
                 if eta < 0.0 {
                     "--:--".to_string()
@@ -211,7 +285,7 @@ fn draw_test(f: &mut Frame, app: &App, area: Rect) {
             .collect::<Vec<_>>()
             .join("  ");
         Line::from(vec![
-            Span::styled("s cycles size  ", Style::new().fg(MUTED)),
+            label("s cycles size  "),
             Span::styled(list, Style::new().fg(MUTED)),
         ])
     };
@@ -265,6 +339,7 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
     let header = Row::new(vec![
         Cell::from("#"),
         Cell::from("direction"),
+        Cell::from("via"),
         Cell::from("size"),
         Cell::from("time"),
         Cell::from("MiB/s"),
@@ -280,14 +355,10 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
         .rev()
         .take(6)
         .map(|(i, r)| {
-            let color = match r.dir {
-                Dir::Upload => Color::LightGreen,
-                Dir::Download => Color::LightBlue,
-                Dir::Both => Color::LightMagenta,
-            };
             Row::new(vec![
                 Cell::from(format!("{}", i + 1)),
-                Cell::from(r.dir.label()).style(Style::new().fg(color)),
+                Cell::from(r.dir.label()).style(Style::new().fg(direction_color(r.dir))),
+                Cell::from(r.backend.label()).style(Style::new().fg(backend_color(r.backend))),
                 Cell::from(fmt::bytes(r.bytes)),
                 Cell::from(fmt::duration(r.secs)),
                 Cell::from(format!("{:.1}", r.bps() / (1024.0 * 1024.0))),
@@ -312,6 +383,7 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
         [
             Constraint::Length(4),
             Constraint::Length(10),
+            Constraint::Length(5),
             Constraint::Length(10),
             Constraint::Length(12),
             Constraint::Length(8),
@@ -337,6 +409,21 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
                 rect,
             );
         }
+    }
+}
+
+fn direction_color(dir: Dir) -> Color {
+    match dir {
+        Dir::Upload => Color::LightGreen,
+        Dir::Download => Color::LightBlue,
+        Dir::Both => Color::LightMagenta,
+    }
+}
+
+fn backend_color(backend: Backend) -> Color {
+    match backend {
+        Backend::Mtp => Color::LightYellow,
+        Backend::Adb => Color::LightCyan,
     }
 }
 
@@ -366,13 +453,15 @@ fn last_run_lines(last: Option<&LastRun>) -> Vec<Line<'static>> {
     last.reports
         .iter()
         .map(|r| {
-            let color = match r.dir {
-                Dir::Upload => Color::LightGreen,
-                Dir::Download => Color::LightBlue,
-                Dir::Both => Color::LightMagenta,
-            };
             Line::from(vec![
-                Span::styled(format!("{:<9}", r.dir.label()), Style::new().fg(color)),
+                Span::styled(
+                    format!("{:<9}", r.dir.label()),
+                    Style::new().fg(direction_color(r.dir)),
+                ),
+                Span::styled(
+                    format!("{:<5}", r.backend.label()),
+                    Style::new().fg(backend_color(r.backend)),
+                ),
                 Span::styled(
                     format!("{:<10}", fmt::bytes(r.bytes)),
                     Style::new().add_modifier(Modifier::BOLD),
@@ -396,6 +485,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     keys.extend(key("b", "both"));
     keys.extend(key("s", "size"));
     keys.extend(key("k", "keep"));
+    keys.extend(key("a", "backend"));
     keys.extend(key("r", "rescan"));
     keys.extend(key("?", "help"));
     if app.is_running() {
@@ -421,8 +511,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let width = area.width.min(76);
-    let height = area.height.min(18);
+    let width = area.width.min(78);
+    let height = area.height.min(22);
     let popup = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -436,7 +526,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(Span::styled(
-            " MTP speed test ",
+            " MTP / ADB speed test ",
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
     let inner = block.inner(popup);
@@ -444,7 +534,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
 
     let lines = vec![
         Line::from(Span::styled(
-            "This measures real MTP transfer speed through gvfs/libmtp.",
+            "Measures real transfer speed through gvfs/libmtp (MTP) or adb.",
             Style::new().fg(MUTED),
         )),
         Line::from(""),
@@ -452,6 +542,13 @@ fn draw_help(f: &mut Frame, area: Rect) {
             Span::styled("u / d / b", Style::new().fg(ACCENT)),
             Span::styled(
                 "   start upload, download or both (sequential)",
+                Style::new(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("a", Style::new().fg(ACCENT)),
+            Span::styled(
+                "           switch backend: MTP (gvfs) <-> adb",
                 Style::new(),
             ),
         ]),
@@ -480,11 +577,15 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "MiB/s = 1024*1024 bytes/s. MB/s = 10^6 bytes/s.",
+            "MTP: phone unlocked with \"File transfer / MTP\" (gvfs + libmtp).",
             Style::new().fg(MUTED),
         )),
         Line::from(Span::styled(
-            "Phone must be unlocked with \"File transfer / MTP\" selected.",
+            "ADB: USB debugging enabled and authorised, adb in PATH.",
+            Style::new().fg(MUTED),
+        )),
+        Line::from(Span::styled(
+            "MiB/s = 1024*1024 bytes/s. MB/s = 10^6 bytes/s.",
             Style::new().fg(MUTED),
         )),
         Line::from(Span::styled(
@@ -502,11 +603,20 @@ mod tests {
 
     use super::draw;
     use crate::app::{App, LastRun, Progress};
-    use crate::transfer::{Dir, Report};
+    use crate::transfer::{Backend, Dir, Report};
 
     fn render(app: &App, width: u16, height: u16) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
+    }
+
+    fn report(backend: Backend, dir: Dir, secs: f64) -> Report {
+        Report {
+            backend,
+            dir,
+            bytes: 256 * 1024 * 1024,
+            secs,
+        }
     }
 
     #[test]
@@ -516,6 +626,7 @@ mod tests {
             render(&app, w, h);
         }
 
+        // Running, with history and a last run.
         app.progress = Progress {
             done: 109 * 1024 * 1024,
             total: 256 * 1024 * 1024,
@@ -526,29 +637,26 @@ mod tests {
         app.speeds = (0..40).map(|i| 20 + i % 12).collect();
         app.peak_bps = 31.2 * 1024.0 * 1024.0;
         app.history = (0..9)
-            .map(|i| Report {
-                dir: if i % 2 == 0 {
-                    Dir::Upload
-                } else {
-                    Dir::Download
-                },
-                bytes: 256 * 1024 * 1024,
-                secs: 10.0 + i as f64,
+            .map(|i| {
+                report(
+                    if i % 2 == 0 {
+                        Backend::Mtp
+                    } else {
+                        Backend::Adb
+                    },
+                    if i % 2 == 0 {
+                        Dir::Upload
+                    } else {
+                        Dir::Download
+                    },
+                    10.0 + i as f64,
+                )
             })
             .collect();
         app.last = Some(LastRun {
-            dir: Some(Dir::Both),
             reports: vec![
-                Report {
-                    dir: Dir::Upload,
-                    bytes: 256 * 1024 * 1024,
-                    secs: 9.8,
-                },
-                Report {
-                    dir: Dir::Download,
-                    bytes: 256 * 1024 * 1024,
-                    secs: 11.2,
-                },
+                report(Backend::Mtp, Dir::Upload, 9.8),
+                report(Backend::Adb, Dir::Download, 11.2),
             ],
             cancelled: false,
             error: None,
@@ -558,11 +666,22 @@ mod tests {
             render(&app, w, h);
         }
 
-        app.show_help = true;
+        // adb backend, including the unauthorised and missing cases.
+        app.backend = Backend::Adb;
+        render(&app, 100, 30);
+        app.adb_devices[0].state = "unauthorized".to_string();
+        render(&app, 100, 30);
+        app.adb_devices.clear();
+        app.adb_note = Some("cannot run adb: No such file or directory".to_string());
         render(&app, 100, 30);
 
-        app.device = None;
+        app.show_help = true;
+        render(&app, 100, 30);
         app.show_help = false;
+
+        // MTP backend without a device.
+        app.backend = Backend::Mtp;
+        app.mtp_devices.clear();
         app.level = crate::app::Level::Error;
         app.push_log("no MTP device found", crate::app::Level::Error);
         render(&app, 80, 24);

@@ -1,14 +1,14 @@
 [package]
 name = "mtp-speed-test"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Terminal benchmark for real USB MTP throughput on Android (upload/download MiB/s)"
+description = "Terminal benchmark for real USB transfer speed on Android over MTP (gvfs/libmtp) or adb: upload/download MiB/s, live progress and history"
 readme = "README.md"
 repository = "https://github.com/sulthonuladib/mtp-speed-test"
 homepage = "https://github.com/sulthonuladib/mtp-speed-test"
 license = "MIT"
-keywords = ["mtp", "android", "usb", "benchmark", "ratatui"]
+keywords = ["mtp", "adb", "android", "usb", "benchmark"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

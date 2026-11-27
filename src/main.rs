@@ -1,5 +1,6 @@
-//! mtp-speed-test - measure real USB MTP transfer speed from a terminal.
+//! mtp-speed-test - measure real USB transfer speed to an Android phone.
 
+mod adb;
 mod app;
 mod fmt;
 mod mtp;
@@ -15,13 +16,16 @@ use ratatui::crossterm::event::{
 };
 
 use app::App;
-use transfer::{Config, Dir, Event};
+use transfer::{Backend, Config, Dir, Event, Target};
 
 const DEFAULT_FOLDER: &str = "MTP_Speedtest";
 
 struct Args {
     size: Option<u64>,
     dir: Option<Dir>,
+    backend: Option<Backend>,
+    adb_serial: Option<String>,
+    adb_path: String,
     mount: Option<PathBuf>,
     folder: String,
     keep: bool,
@@ -36,6 +40,9 @@ impl Default for Args {
         Args {
             size: None,
             dir: None,
+            backend: None,
+            adb_serial: None,
+            adb_path: adb::DEFAULT_BASE.to_string(),
             mount: None,
             folder: DEFAULT_FOLDER.to_string(),
             keep: false,
@@ -50,28 +57,33 @@ impl Default for Args {
 fn usage() -> String {
     format!(
         "\
-mtp-speed-test - measure USB MTP transfer speed (Android <-> host)
+mtp-speed-test - measure USB transfer speed to an Android phone (MTP or adb)
 
 Usage:
   mtp-speed-test [options]
 
+Backend:
+  -b, --backend <NAME>   mtp | adb          (default: mtp, or adb when no MTP device)
+      --adb-serial <SER> pick one adb device (default: first usable one)
+      --adb-path <DIR>   directory to test in on the device (default /sdcard)
+      --mount <PATH>     use this gvfs MTP mount instead of auto-detecting
+
 Options:
   -s, --size <SIZE>      test file size, e.g. 256M, 512M, 1G  (default 256M)
   -d, --direction <DIR>  upload | download | both  (plain mode; default both)
-      --mount <PATH>     use this gvfs MTP mount instead of auto-detecting
       --folder <NAME>    folder on the device          (default {DEFAULT_FOLDER})
       --keep             keep the test file on the device
       --plain            no TUI: run once, print progress and results
-      --list             list detected MTP devices and exit
+      --list             list detected MTP/adb devices and exit
   -h, --help             show this help
   -V, --version          print the version
 
-The phone must be unlocked and set to \"File transfer / MTP\".
-Requires gvfs (gvfs-mtp) and libmtp; both are part of Omarchy.
+MTP needs the phone unlocked with \"File transfer / MTP\" (gvfs + libmtp).
+ADB needs USB debugging enabled, the prompt accepted, and adb in PATH.
 
 In the TUI:
-  u upload   d download   b both   s size   k keep files   r rescan
-  esc cancel  ? help  q quit
+  u upload   d download   b both   a backend   s size   k keep files
+  r rescan   ? help   esc cancel   q quit
 "
     )
 }
@@ -96,6 +108,15 @@ fn parse_args() -> Result<Args, String> {
                     format!("unknown direction {v:?} (use upload, download or both)")
                 })?);
             }
+            "-b" | "--backend" => {
+                let v = value("--backend")?;
+                args.backend = Some(
+                    Backend::parse(&v)
+                        .ok_or_else(|| format!("unknown backend {v:?} (use mtp or adb)"))?,
+                );
+            }
+            "--adb-serial" => args.adb_serial = Some(value("--adb-serial")?),
+            "--adb-path" => args.adb_path = adb::normalize_base(&value("--adb-path")?),
             "--mount" => args.mount = Some(PathBuf::from(value("--mount")?)),
             "--folder" => {
                 let v = value("--folder")?;
@@ -109,6 +130,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if args.list && args.plain {
         return Err("--list and --plain are mutually exclusive".to_string());
+    }
+    if args.mount.is_some() && args.backend == Some(Backend::Adb) {
+        return Err("--mount only applies to the MTP backend".to_string());
     }
     Ok(args)
 }
@@ -142,70 +166,216 @@ fn main() {
     }
 }
 
-fn resolve_device(args: &Args) -> Result<mtp::Device, String> {
-    if let Some(path) = &args.mount {
-        return mtp::scan_explicit(path);
-    }
-    let (devices, log) = mtp::discover(true);
-    for line in &log {
+// ---------------------------------------------------------------------------
+// Device selection (non-interactive modes).
+// ---------------------------------------------------------------------------
+
+enum Chosen {
+    Mtp(mtp::Device),
+    Adb(adb::Device),
+}
+
+fn print_log(lines: &[String]) {
+    for line in lines {
         eprintln!("{line}");
     }
-    devices.into_iter().next().ok_or_else(|| {
-        "no MTP device found (unlock the phone, choose \"File transfer / MTP\")".to_string()
-    })
+}
+
+fn pick_adb(args: &Args) -> Result<Chosen, String> {
+    let devices = adb::list()?;
+    let chosen = match &args.adb_serial {
+        Some(serial) => devices
+            .iter()
+            .find(|d| &d.serial == serial)
+            .cloned()
+            .ok_or_else(|| format!("adb device {serial} not found (check `adb devices`)"))?,
+        None => devices
+            .iter()
+            .find(|d| d.usable())
+            .cloned()
+            .or_else(|| devices.first().cloned())
+            .ok_or_else(|| {
+                "no adb device connected (enable USB debugging, check `adb devices`)".to_string()
+            })?,
+    };
+    if !chosen.usable() {
+        return Err(format!(
+            "adb device {} is {} (authorise it on the phone)",
+            chosen.serial, chosen.state
+        ));
+    }
+    let mut chosen = chosen;
+    adb::refresh_details(&mut chosen, &args.adb_path);
+    Ok(Chosen::Adb(chosen))
+}
+
+fn choose(args: &Args) -> Result<Chosen, String> {
+    let mtp_device = |log: &mut Vec<String>| -> Option<Chosen> {
+        match &args.mount {
+            Some(path) => mtp::scan_explicit(path).ok().map(Chosen::Mtp),
+            None => {
+                let (devices, messages) = mtp::discover(true);
+                log.extend(messages);
+                devices.into_iter().next().map(Chosen::Mtp)
+            }
+        }
+    };
+
+    match args.backend {
+        Some(Backend::Mtp) => {
+            let mut log = Vec::new();
+            let chosen = mtp_device(&mut log);
+            print_log(&log);
+            chosen.ok_or_else(|| {
+                "no MTP device found (unlock the phone, choose \"File transfer / MTP\")".to_string()
+            })
+        }
+        Some(Backend::Adb) => pick_adb(args),
+        None => {
+            let mut log = Vec::new();
+            if let Some(chosen) = mtp_device(&mut log) {
+                return Ok(chosen);
+            }
+            match pick_adb(args) {
+                Ok(chosen) => Ok(chosen),
+                Err(adb_err) => {
+                    print_log(&log);
+                    Err(format!("no MTP device and no adb device ({adb_err})"))
+                }
+            }
+        }
+    }
 }
 
 fn list_mode(args: &Args) -> i32 {
-    let devices = if let Some(path) = &args.mount {
-        match mtp::scan_explicit(path) {
-            Ok(d) => vec![d],
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 1;
-            }
-        }
-    } else {
-        let (devices, log) = mtp::discover(true);
-        for line in log {
-            eprintln!("{line}");
-        }
-        devices
-    };
+    let mut found = false;
 
-    if devices.is_empty() {
-        eprintln!("no MTP devices found");
-        return 1;
+    if args.backend != Some(Backend::Adb) {
+        let devices = match &args.mount {
+            Some(path) => match mtp::scan_explicit(path) {
+                Ok(device) => vec![device],
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
+            None => {
+                let (devices, log) = mtp::discover(true);
+                print_log(&log);
+                devices
+            }
+        };
+        if !devices.is_empty() {
+            println!("MTP devices:");
+            for (i, d) in devices.iter().enumerate() {
+                println!("  [{i}] {}", d.summary());
+                println!("      mount:   {}", d.mount.display());
+                println!("      storage: {}", d.storage.display());
+                println!("      space:   {}", d.space_text());
+            }
+            found = true;
+        }
     }
-    for (i, d) in devices.iter().enumerate() {
-        println!("[{i}] {}", d.summary());
-        println!("    mount:   {}", d.mount.display());
-        println!("    storage: {}", d.storage.display());
-        println!("    space:   {}", d.space_text());
+
+    if args.backend != Some(Backend::Mtp) {
+        match adb::list() {
+            Ok(mut devices) => {
+                for device in devices.iter_mut() {
+                    adb::refresh_details(device, &args.adb_path);
+                }
+                if !devices.is_empty() {
+                    println!("ADB devices:");
+                    for (i, d) in devices.iter().enumerate() {
+                        println!("  [{i}] {} [{}]", d.summary(), d.state);
+                        println!("      serial: {}", d.serial);
+                        println!(
+                            "      test:   {}:{}",
+                            d.serial,
+                            adb::join_remote(&args.adb_path, &args.folder)
+                        );
+                        println!("      space:  {}", d.space_text());
+                    }
+                    found = true;
+                }
+            }
+            Err(e) => eprintln!("adb: {e}"),
+        }
+    }
+
+    if !found {
+        eprintln!("no MTP or adb devices found");
+        return 1;
     }
     0
 }
 
 fn plain_mode(args: &Args) -> i32 {
-    let device = match resolve_device(args) {
-        Ok(d) => d,
+    let chosen = match choose(args) {
+        Ok(chosen) => chosen,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
+
+    let (target, summary, free, path, backend) = match chosen {
+        Chosen::Mtp(d) => (
+            Target::Mtp {
+                storage: d.storage.clone(),
+            },
+            d.summary(),
+            d.free,
+            d.storage.display().to_string(),
+            Backend::Mtp,
+        ),
+        Chosen::Adb(d) => {
+            let base = adb::normalize_base(&args.adb_path);
+            let folder = adb::join_remote(&base, &args.folder);
+            (
+                Target::Adb {
+                    serial: d.serial.clone(),
+                    base,
+                },
+                d.summary(),
+                d.free,
+                format!("{}:{folder}", d.serial),
+                Backend::Adb,
+            )
+        }
+    };
+
     let dir = args.dir.unwrap_or(Dir::Both);
     let size = args.size.unwrap_or(256 * 1024 * 1024);
+
+    if matches!(dir, Dir::Upload | Dir::Both)
+        && let Some(free) = free
+        && free > 0
+        && free < size + 8 * 1024 * 1024
+    {
+        eprintln!(
+            "error: only {} free on the device, need about {}",
+            fmt::bytes(free),
+            fmt::bytes(size + 8 * 1024 * 1024)
+        );
+        return 1;
+    }
+
     let cfg = Config {
-        storage: device.storage.clone(),
+        target,
         folder: args.folder.clone(),
         size,
         dir,
         keep: args.keep,
     };
 
-    println!("device: {}", device.summary());
-    println!("space:  {}", device.space_text());
-    println!("test:   {} {} via MTP", dir.label(), fmt::bytes(size));
+    println!("device: {summary}");
+    println!("path:   {path}");
+    println!(
+        "test:   {} {} via {}",
+        dir.label(),
+        fmt::bytes(size),
+        backend.label()
+    );
 
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = transfer::start(cfg, tx);
@@ -306,8 +476,19 @@ fn plain_mode(args: &Args) -> i32 {
     0
 }
 
+// ---------------------------------------------------------------------------
+// TUI.
+// ---------------------------------------------------------------------------
+
 fn tui_mode(args: &Args) -> std::io::Result<()> {
-    let mut app = App::new(args.mount.clone(), args.folder.clone(), args.keep);
+    let mut app = App::new(app::Options {
+        backend: args.backend,
+        adb_serial: args.adb_serial.clone(),
+        adb_base: args.adb_path.clone(),
+        mount: args.mount.clone(),
+        folder: args.folder.clone(),
+        keep: args.keep,
+    });
     if let Some(size) = args.size {
         app.set_size(size);
     }
@@ -358,6 +539,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('u') => app.start(Dir::Upload),
         KeyCode::Char('d') => app.start(Dir::Download),
         KeyCode::Char('b') => app.start(Dir::Both),
+        KeyCode::Char('a') => app.switch_backend(),
         KeyCode::Char('s') => app.cycle_size(),
         KeyCode::Char('k') => {
             app.keep = !app.keep;
