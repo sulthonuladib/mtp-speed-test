@@ -205,8 +205,10 @@ fi
 case "$kernel" in
     Linux)
         info ""
-        info "Next: unlock the phone, pick \"File transfer / MTP\", then run $BIN_NAME"
-        info "(needs gvfs-mtp and libmtp; both are in Omarchy/Arch)."
+        info "Next: unlock the phone, then run $BIN_NAME"
+        info "  MTP backend: pick \"File transfer / MTP\" (needs gvfs-mtp + libmtp)"
+        info "  ADB backend: enable USB debugging and authorise this computer (needs adb)"
+        info "Press a in the TUI to switch backends, or start with: $BIN_NAME --backend adb"
         ;;
     *)
         info ""
