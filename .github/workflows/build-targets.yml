@@ -1,0 +1,108 @@
+name: Build targets
+
+# Reusable: builds the release binary for every supported OS/arch.
+# Called by ci.yml (build only) and release.yml (build + archives).
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Build release archives and upload them as artifacts
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            musl: false
+          - os: macos-15
+            target: aarch64-apple-darwin
+            musl: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            musl: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            musl: false
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-
+
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *linux-musl ]]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          fi
+          cargo build --release --locked --target "$TARGET"
+
+      - name: Package (unix)
+        if: ${{ inputs.package && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          asset="mtp-speed-test-${version}-${{ matrix.target }}"
+          mkdir -p "dist/${asset}"
+          cp "target/${{ matrix.target }}/release/mtp-speed-test" "dist/${asset}/"
+          tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
+          rm -rf "dist/${asset}"
+
+      - name: Package (windows)
+        if: ${{ inputs.package && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          $asset = "mtp-speed-test-$version-${{ matrix.target }}"
+          $stage = "dist/$asset"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/mtp-speed-test.exe" "$stage/" -Force
+          Compress-Archive -Path $stage -DestinationPath "dist/$asset.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload artifacts
+        if: ${{ inputs.package }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mtp-speed-test-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

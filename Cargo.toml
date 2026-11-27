@@ -1,0 +1,23 @@
+[package]
+name = "mtp-speed-test"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Terminal benchmark for real USB MTP throughput on Android (upload/download MiB/s)"
+readme = "README.md"
+repository = "https://github.com/sulthonuladib/mtp-speed-test"
+homepage = "https://github.com/sulthonuladib/mtp-speed-test"
+license = "MIT"
+keywords = ["mtp", "android", "usb", "benchmark", "ratatui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+ratatui = "0.30.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
