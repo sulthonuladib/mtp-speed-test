@@ -161,7 +161,7 @@ try {
     Write-Info 'If PATH did not pick it up, add it manually with:'
     Write-Info "  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';$InstallDir', 'User')"
     Write-Info ''
-    Write-Warning 'This Windows build cannot reach a phone over MTP; MTP support needs Linux with gvfs/libmtp.'
+    Write-Warning 'This Windows build cannot reach a phone over MTP/adb; both need Linux with gvfs/libmtp or adb.'
 } finally {
     Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
 }

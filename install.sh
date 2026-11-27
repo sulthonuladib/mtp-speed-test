@@ -212,6 +212,6 @@ case "$kernel" in
         ;;
     *)
         info ""
-        warn "this build cannot reach a phone over MTP: that needs Linux plus gvfs/libmtp."
+        warn "this build cannot reach a phone over MTP/adb: that needs Linux with gvfs/libmtp or adb."
         ;;
 esac
